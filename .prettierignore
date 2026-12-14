@@ -1,0 +1,6 @@
+package-lock.json
+dist
+coverage
+.local-tools
+.npm-cache
+prisma/migrations

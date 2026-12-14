@@ -1,0 +1,215 @@
+x-app-env: &app-env
+  DATABASE_URL: &database-url mysql://hotel_app:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}@mysql:3306/hotel_offers?connection_limit=10&connect_timeout=5
+  REDIS_URL: redis://redis:6379
+  TEMPORAL_ADDRESS: temporal:7233
+  TEMPORAL_NAMESPACE: default
+  TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-hotel-aggregation}
+  PORT: "3000"
+  WORKER_HEALTH_PORT: "3001"
+  SUPPLIER_BASE_URL: http://api:3000
+  SUPPLIER_HTTP_TIMEOUT_MS: ${SUPPLIER_HTTP_TIMEOUT_MS:-2000}
+  SUPPLIER_ACTIVITY_TIMEOUT_MS: ${SUPPLIER_ACTIVITY_TIMEOUT_MS:-3000}
+  STORAGE_ACTIVITY_TIMEOUT_MS: ${STORAGE_ACTIVITY_TIMEOUT_MS:-30000}
+  ACTIVITY_ATTEMPTS: ${ACTIVITY_ATTEMPTS:-3}
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+  PARTIAL_CACHE_TTL_SECONDS: ${PARTIAL_CACHE_TTL_SECONDS:-30}
+  REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-45000}
+  WORKFLOW_TIMEOUT_MS: ${WORKFLOW_TIMEOUT_MS:-60000}
+  HEALTH_TIMEOUT_MS: ${HEALTH_TIMEOUT_MS:-2500}
+  SUPPLIER_A_FAIL: ${SUPPLIER_A_FAIL:-false}
+  SUPPLIER_B_FAIL: ${SUPPLIER_B_FAIL:-false}
+  SUPPLIER_A_DELAY_MS: ${SUPPLIER_A_DELAY_MS:-0}
+  SUPPLIER_B_DELAY_MS: ${SUPPLIER_B_DELAY_MS:-0}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+
+x-runtime: &runtime
+  image: hotel-offer-orchestrator:local
+  build:
+    context: .
+    target: runtime
+  environment: *app-env
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 20s
+
+x-temporal-sql-env: &temporal-sql-env
+  DB: mysql8
+  DB_PORT: "3306"
+  MYSQL_SEEDS: temporal-mysql
+  MYSQL_USER: root
+  MYSQL_PWD: ${TEMPORAL_MYSQL_ROOT_PASSWORD:?Set TEMPORAL_MYSQL_ROOT_PASSWORD in .env}
+
+x-mysql-health: &mysql-health
+  test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+  interval: 5s
+  timeout: 4s
+  retries: 24
+  start_period: 20s
+
+services:
+  mysql:
+    image: mysql:8.4.13.1
+    environment:
+      MYSQL_DATABASE: hotel_offers
+      MYSQL_USER: hotel_app
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck: *mysql-health
+
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  temporal-mysql:
+    image: mysql:8.4.13.1
+    environment:
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_ROOT_PASSWORD: ${TEMPORAL_MYSQL_ROOT_PASSWORD:?Set TEMPORAL_MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - temporal-mysql-data:/var/lib/mysql
+    healthcheck: *mysql-health
+
+  temporal-schema:
+    image: temporalio/admin-tools:1.32.3
+    depends_on:
+      temporal-mysql:
+        condition: service_healthy
+    environment: *temporal-sql-env
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export SQL_PASSWORD="$$MYSQL_PWD"
+        schema_tool() {
+          temporal-sql-tool --plugin "$$DB" --ep "$$MYSQL_SEEDS" -p "$$DB_PORT" -u "$$MYSQL_USER" "$$@"
+        }
+        init_schema() {
+          schema_tool --db "$$1" create
+          schema_tool --db "$$1" setup-schema -v 0.0
+          schema_tool --db "$$1" update-schema --schema-name "mysql/v8/$$2"
+        }
+        init_schema temporal temporal
+        init_schema temporal_visibility visibility
+
+  temporal:
+    image: temporalio/server:1.32.3
+    depends_on:
+      temporal-schema:
+        condition: service_completed_successfully
+    environment:
+      <<: *temporal-sql-env
+      BIND_ON_IP: "0.0.0.0"
+      TEMPORAL_ADDRESS: "127.0.0.1:7233"
+    volumes:
+      - ./docker/temporal-dynamicconfig.yaml:/etc/temporal/config/dynamicconfig/docker.yaml:ro
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  temporal-namespace:
+    image: temporalio/admin-tools:1.32.3
+    depends_on:
+      temporal:
+        condition: service_healthy
+    restart: "on-failure:5"
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in 1 2 3 4 5; do
+          if temporal operator namespace describe --namespace default ||
+            temporal operator namespace create --namespace default --retention 24h; then
+            exit 0
+          fi
+          sleep 2
+        done
+        exit 1
+
+  temporal-ui:
+    image: temporalio/ui:2.58.1
+    depends_on:
+      temporal-namespace:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      target: migrate
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  api:
+    <<: *runtime
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      temporal-namespace:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *runtime
+    command: ["node", "dist/temporal/worker.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      temporal-namespace:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mysql-data:
+  redis-data:
+  temporal-mysql-data:

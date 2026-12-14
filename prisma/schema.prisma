@@ -1,0 +1,87 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Supplier {
+  A
+  B
+}
+
+enum SupplierStatus {
+  SUCCESS
+  FAILED
+}
+
+enum AggregationStatus {
+  SUCCESS
+  PARTIAL
+  FAILED
+}
+
+model Hotel {
+  id             Int             @id @default(autoincrement())
+  name           String          @db.VarChar(200)
+  normalizedName String          @db.VarChar(200)
+  city           String          @db.VarChar(80)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  offers         SupplierOffer[]
+  best           BestHotelOffer?
+
+  @@unique([city, normalizedName])
+}
+
+model SupplierOffer {
+  id              Int             @id @default(autoincrement())
+  hotelId         Int
+  hotel           Hotel           @relation(fields: [hotelId], references: [id])
+  supplier        Supplier
+  supplierHotelId String          @db.VarChar(100)
+  price           Decimal         @db.Decimal(12, 2)
+  commissionPct   Decimal         @db.Decimal(5, 2)
+  isAvailable     Boolean         @default(true)
+  lastFetchedAt   DateTime
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  best            BestHotelOffer?
+
+  @@unique([id, hotelId])
+  @@unique([hotelId, supplier, supplierHotelId])
+  @@index([supplier, isAvailable, hotelId])
+}
+
+model BestHotelOffer {
+  id              Int           @id @default(autoincrement())
+  hotelId         Int           @unique
+  hotel           Hotel         @relation(fields: [hotelId], references: [id])
+  supplierOfferId Int
+  supplierOffer   SupplierOffer @relation(fields: [supplierOfferId, hotelId], references: [id, hotelId])
+  price           Decimal       @db.Decimal(12, 2)
+  commissionPct   Decimal       @db.Decimal(5, 2)
+  aggregatedAt    DateTime
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([supplierOfferId, hotelId])
+}
+
+model AggregationRun {
+  id              String            @id @db.VarChar(36)
+  workflowId      String            @db.VarChar(120)
+  city            String            @db.VarChar(80)
+  status          AggregationStatus
+  supplierAStatus SupplierStatus
+  supplierBStatus SupplierStatus
+  hotelCount      Int
+  startedAt       DateTime
+  completedAt     DateTime          @default(now())
+  errorMessage    String?           @db.VarChar(255)
+
+  @@index([city, startedAt, id])
+  @@index([workflowId])
+}

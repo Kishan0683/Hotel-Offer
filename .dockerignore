@@ -1,0 +1,16 @@
+node_modules
+dist
+coverage
+.local-tools
+.npm-cache
+.git
+.aws
+.agents
+.codex
+.npmrc
+*.log
+.env
+.env.*
+tests
+docs
+postman

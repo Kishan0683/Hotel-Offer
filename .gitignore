@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.local-tools/
+.npm-cache/
+.env
+.env.*
+!.env.example
+.npmrc
+.aws/
+*.log
